@@ -1,5 +1,8 @@
 # 改自 docs/upstream/Build_sy108_UDX710.yml。
 # 只在手动点 Run workflow 时编译，结果作为下载件保留 14 天，不创建 Release。
+#
+# 编译工具和工具链只在变化时编一次，存进缓存；主系统和 Recovery 在两台机器上同时编。
+# GitHub 会删掉 7 天没用过的缓存，那之后的第一次编译会慢一些。
 name: 编译固件
 
 on:
@@ -22,92 +25,156 @@ env:
   # v26 基础系统所用的提交；软件源提交见 config/feeds.conf，内核版本见 kernel-7.3
   IMM_COMMIT: 78eb1c4aeb24ef3f48676a682255beb7fa31bc8b
   TZ: Asia/Shanghai
-  OUT: ${{ github.workspace }}/out
+  CCACHE_MAXSIZE: 2G
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  build:
+  toolchain:
+    name: 工具链
     runs-on: ubuntu-26.04
-    timeout-minutes: 355
-    defaults:
-      run:
-        shell: bash
+    timeout-minutes: 180
+    outputs:
+      key: ${{ steps.source.outputs.key }}
+    steps:
+      - uses: actions/checkout@v7
 
+      - name: 取源码
+        id: source
+        run: bash .github/scripts/source.sh
+
+      - name: 看看有没有现成的
+        id: cached
+        uses: actions/cache/restore@v6
+        with:
+          path: &toolchain |
+            openwrt/staging_dir/host
+            openwrt/staging_dir/toolchain-*
+            openwrt/build_dir/host
+            openwrt/build_dir/toolchain-*
+          key: ${{ steps.source.outputs.key }}
+          lookup-only: true
+
+      - name: 安装编译依赖
+        if: steps.cached.outputs.cache-hit != 'true'
+        run: bash .github/scripts/depends.sh
+
+      - name: 编译工具链
+        if: steps.cached.outputs.cache-hit != 'true'
+        run: |
+          bash .github/scripts/config.sh sy108.config
+          cd openwrt
+          make -j8 tools/download toolchain/download || make tools/download toolchain/download V=s
+          make -j"$(nproc)" toolchain/install || make -j1 toolchain/install V=s
+          # build_dir 里只留“已编好”的空标记文件，源码和中间文件不用存
+          find build_dir/host build_dir/toolchain-* ! -type d ! \( -type f -empty \) -delete
+          find build_dir/host build_dir/toolchain-* -type d -empty -delete
+          du -sh staging_dir/* build_dir/*
+
+      - name: 存起来
+        if: steps.cached.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: *toolchain
+          key: ${{ steps.source.outputs.key }}
+
+  build:
+    name: ${{ matrix.target == 'system' && '主系统' || 'Recovery' }}
+    needs: toolchain
+    runs-on: ubuntu-26.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.recovery && '["system","recovery"]' || '["system"]') }}
+    env:
+      OUT: ${{ github.workspace }}/out
     steps:
       - uses: actions/checkout@v7
 
       - name: 腾出磁盘空间
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
-            /opt/hostedtoolcache/CodeQL /usr/share/swift
           nproc; free -g; df -h /
+          # 删这些要两分钟，放到后台，不用等
+          sudo nohup rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift > /dev/null 2>&1 &
 
       - name: 安装编译依赖
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          sudo apt-get -y update
-          sudo -E apt-get -y install --no-install-recommends \
-            autoconf automake autopoint bc binutils bison build-essential bzip2 clang cmake cpio curl \
-            device-tree-compiler dwarves file flex g++ gawk gettext git gperf help2man intltool jq kmod \
-            libdeflate-tools libelf-dev libffi-dev libfuse-dev libglib2.0-dev libgmp3-dev libjson-c-dev \
-            liblz4-dev libmnl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
-            libssl-dev libtool llvm m4 ninja-build patch pkgconf python3 python3-cryptography python3-dev \
-            python3-pyelftools python3-setuptools quilt rsync scons squashfs-tools swig texinfo time \
-            unzip wget xsltproc xxd xz-utils zlib1g-dev zstd
+        run: bash .github/scripts/depends.sh
 
-      - name: 取 ImmortalWrt 源码
-        run: |
-          git init -q openwrt
-          cd openwrt
-          git fetch -q --depth 1 "$IMM_REPO" "$IMM_COMMIT"
-          git checkout -q FETCH_HEAD
-          git log --oneline -1
+      - name: 取源码
+        run: bash .github/scripts/source.sh
 
-      - name: 套用本仓库改动
-        working-directory: openwrt
-        run: |
-          bash "$GITHUB_WORKSPACE/diy-sy108.sh"
-          cp "$GITHUB_WORKSPACE/config/feeds.conf" feeds.conf
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a -f
-          cp "$GITHUB_WORKSPACE"/scripts/sy108/patches/lpac/*.patch feeds/packages/utils/lpac/patches/
+      - name: 取工具链
+        uses: actions/cache/restore@v6
+        with:
+          path: *toolchain
+          key: ${{ needs.toolchain.outputs.key }}
+          fail-on-cache-miss: true
 
-      - name: 检查内核补丁
-        run: bash scripts/sy108/check-kernel-patches.sh "$GITHUB_WORKSPACE/openwrt"
-
-      - uses: actions/cache@v6
+      - name: 取软件包源码
+        uses: actions/cache@v6
         with:
           path: openwrt/dl
-          key: dl-${{ env.IMM_COMMIT }}-${{ hashFiles('config/**', 'scripts/sy108/target/linux/generic/kernel-7.3') }}
+          key: dl-${{ matrix.target }}-${{ env.IMM_COMMIT }}-${{ hashFiles('config/**', 'scripts/sy108/target/linux/generic/kernel-7.3') }}
+          restore-keys: |
+            dl-${{ matrix.target }}-
 
-      - name: 下载软件包源码
-        working-directory: openwrt
+      - name: 取上次的编译结果
+        uses: actions/cache/restore@v6
+        with:
+          path: openwrt/.ccache
+          key: ccache-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-${{ matrix.target }}-
+
+      - name: 检查内核补丁
+        if: matrix.target == 'system'
+        run: bash scripts/sy108/check-kernel-patches.sh "$GITHUB_WORKSPACE/openwrt"
+
+      - name: 配置并下载源码
         run: |
-          cp "$GITHUB_WORKSPACE/config/sy108.config" .config
-          make defconfig
+          bash .github/scripts/config.sh ${{ matrix.target == 'system' && 'sy108.config' || 'sy108_rec.config' }}
+          cd openwrt
+          # 标记文件的时间统一到现在，免得解压后先后次序不对又重编
+          scripts/ext-tools.sh --refresh
+          # staging_dir 里还会多一个按旧 GCC 版本号建的空目录，以 build_dir 里的为准
+          tc=$(basename build_dir/toolchain-*)
+          scripts/ext-tools.sh --host-build-dir "build_dir/$tc" \
+            --host-staging-dir-stamp "staging_dir/$tc/stamp" --refresh
           make download -j8 || make download -j1 V=s
 
-      - name: 编译主系统
+      - name: 编译
         working-directory: openwrt
         run: |
           mkdir -p "$OUT/logs"
           make package/sy108-image/host/compile || make package/sy108-image/host/compile V=s
-          make -j"$(nproc)" || make -j1 V=s 2>&1 | tee "$OUT/logs/main.log"
-          cd bin/targets/sprd/udx710
+          make -j"$(nproc)" || make -j1 V=s 2>&1 | tee "$OUT/logs/${{ matrix.target }}.log"
+          staging_dir/host/bin/ccache -d .ccache -s || true
+
+      - name: 存编译结果
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v6
+        with:
+          path: openwrt/.ccache
+          key: ccache-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: 取出主系统
+        if: matrix.target == 'system'
+        working-directory: openwrt/bin/targets/sprd/udx710
+        run: |
           cp *squashfs-sysupgrade.bin "$OUT/OpenWrt-$(cat "$GITHUB_WORKSPACE/VERSION").bin"
           cp *sy108-kernel.bin "$OUT/logs/kernel.bin"
           cp *.manifest "$OUT/logs/main.manifest"
           cp "$GITHUB_WORKSPACE/openwrt/.config" "$OUT/logs/main.config"
 
-      - name: 编译 Recovery
-        if: inputs.recovery
+      - name: 取出 Recovery
+        if: matrix.target == 'recovery'
         working-directory: openwrt
         run: |
-          cp "$GITHUB_WORKSPACE/config/sy108_rec.config" .config
-          make defconfig
           cp .config "$OUT/logs/recovery.config"
-          make package/clean
-          make -j"$(nproc)" || make -j1 V=s 2>&1 | tee "$OUT/logs/recovery.log"
           KDIR=$(ls -d build_dir/target-*/linux-sprd_udx710/linux-7.* | head -1)
           python3 staging_dir/host/share/sy108-image/tools/image/capsule.py \
             --image "$KDIR/arch/arm64/boot/Image" \
@@ -124,16 +191,40 @@ jobs:
           PY
           mv "$OUT"/Recovery-raw.bin* "$OUT/logs/"
 
-      - name: 校验值
+      - name: 磁盘用量
         if: ${{ !cancelled() }}
-        run: |
-          mkdir -p "$OUT"; cd "$OUT"
-          { echo "commit $GITHUB_SHA"; echo "immortalwrt $IMM_COMMIT"; cat "$GITHUB_WORKSPACE/config/feeds.conf"; } > logs/source.txt || true
-          find . -name '*.bin' -exec sha256sum {} + | tee SHA256SUMS.txt
-          df -h /
+        run: df -h /; du -sh openwrt/dl openwrt/.ccache || true
 
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
+        with:
+          name: part-${{ matrix.target }}
+          path: out/
+          retention-days: 1
+
+  collect:
+    name: 合成下载件
+    needs: build
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: part-*
+          path: out
+          merge-multiple: true
+
+      - name: 校验值
+        working-directory: out
+        run: |
+          mkdir -p logs
+          { echo "commit $GITHUB_SHA"; echo "immortalwrt $IMM_COMMIT"; cat "$GITHUB_WORKSPACE/config/feeds.conf"; } > logs/source.txt
+          find . -name '*.bin' -exec sha256sum {} + | tee SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v7
         with:
           name: Dorado-固件
           path: out/
